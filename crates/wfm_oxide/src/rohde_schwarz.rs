@@ -356,16 +356,35 @@ fn source_to_channel(src: &str) -> Option<usize> {
 /// Find `attr="value"` inside a tag fragment (the slice between two `<`
 /// markers). Returns the unescaped value, or `None` if not present.
 fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
-    // Look for ` attr="` then everything up to the next `"`.
-    let needle_with_space = format!(" {attr}=\"");
-    let pos = tag.find(&needle_with_space).map(|p| p + needle_with_space.len())?;
-    let rest = &tag[pos..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+    // Look for ` attr="` then everything up to the next `"`. This runs on every
+    // tag of the file, so it goes from `=` to `=` without building the needle.
+    for (eq, _) in tag.match_indices('=') {
+        let Some(value) = tag[eq + 1..].strip_prefix('"') else { continue };
+        if tag[..eq].strip_suffix(attr).is_some_and(|before| before.ends_with(' ')) {
+            return value.find('"').map(|end| &value[..end]);
+        }
+    }
+    None
 }
 
 /// Used externally to identify the integer vs. float path. Returns true
 /// when the integer voltage-conversion formula must be applied.
 pub fn format_is_integer(format_code: u32) -> bool {
     matches!(format_code, FORMAT_INT8 | FORMAT_INT16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_attr;
+
+    #[test]
+    fn extract_attr_finds_whole_names_only() {
+        let tag = r#"Prop Name="XStart" MyValue="1" Value ="2" Value='3' Value="a=b" I_0="" Open="x"#;
+        assert_eq!(extract_attr(tag, "Name"), Some("XStart"));
+        assert_eq!(extract_attr(tag, "Value"), Some("a=b"));
+        assert_eq!(extract_attr(tag, "I_0"), Some(""));
+        assert_eq!(extract_attr(tag, "Open"), None);
+        assert_eq!(extract_attr(tag, "I_1"), None);
+        assert_eq!(extract_attr("/Prop>", "Name"), None);
+    }
 }

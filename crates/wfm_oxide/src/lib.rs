@@ -88,9 +88,7 @@ impl WfmOxide {
         let start = start.unwrap_or(0).min(total);
         let len = length.unwrap_or(total - start).min(total - start);
 
-        let times: Vec<f64> = (0..len)
-            .map(|i| t.x_origin + (start + i) as f64 * t.x_increment)
-            .collect();
+        let times = py.allow_threads(|| t.times(start, len));
         Ok(Some(times.into_pyarray(py)))
     }
 

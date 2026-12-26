@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{Cursor, Seek, SeekFrom};
+use std::mem::MaybeUninit;
 use memmap2::Mmap;
 use binrw::{BinRead, Endian};
 use crate::dho::{self, DhoHeader};
@@ -7,6 +8,7 @@ use crate::keysight::{self, KeysightHeader};
 use crate::lecroy::{self, LecroyHeader};
 use crate::parser::Parser;
 use crate::rohde_schwarz::{self, RsHeader};
+use crate::sample::fill_chunks;
 use crate::siglent::{self, SiglentHeader};
 
 /// Standard Rigol coupling code → text mapping.
@@ -65,6 +67,27 @@ impl TimeAxis {
     /// Sampling frequency in Hz.
     pub fn sample_rate(&self) -> f64 {
         if self.x_increment > 0.0 { 1.0 / self.x_increment } else { 0.0 }
+    }
+
+    /// Time of sample `index`.
+    #[inline]
+    pub fn at(&self, index: usize) -> f64 {
+        self.x_origin + index as f64 * self.x_increment
+    }
+
+    /// Times of `len` consecutive samples, the first one being sample `start`.
+    pub fn times(&self, start: usize, len: usize) -> Vec<f64> {
+        let fill = |offset: usize, chunk: &mut [MaybeUninit<f64>]| {
+            // Sample indices are exact in f64, and converting a 32-bit
+            // counter is vectorised where a 64-bit one is not.
+            let first = (start + offset) as f64;
+            for (i, t) in (0u32..).zip(chunk) {
+                t.write(self.x_origin + (first + i as f64) * self.x_increment);
+            }
+        };
+        // SAFETY: the loop writes every element of `chunk`, which holds far
+        // fewer than 2^32 of them.
+        unsafe { fill_chunks(len, fill) }
     }
 }
 
@@ -722,5 +745,22 @@ impl WfmFile {
             }
         };
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_match_at() {
+        let t = TimeAxis { x_origin: -1.2051e-3, x_increment: 4.0e-8 };
+        for (start, len) in [(0, 0), (0, 1), (12_345, 1000), (3, 400_001)] {
+            let got = t.times(start, len);
+            assert_eq!(got.len(), len);
+            for (i, v) in got.iter().enumerate() {
+                assert_eq!(v.to_bits(), t.at(start + i).to_bits());
+            }
+        }
     }
 }

@@ -46,8 +46,10 @@ struct ParsedBlock {
     decompressed: Vec<u8>,
 }
 
-fn try_decompress(data: &[u8], decomp_size: usize) -> Vec<u8> {
-    let mut decoder = ZlibDecoder::new(data);
+/// `decoder` is reused between blocks: a capture has dozens of them, and setting
+/// up a new decoder costs more than inflating a few hundred bytes.
+fn try_decompress<'a>(decoder: &mut ZlibDecoder<&'a [u8]>, data: &'a [u8], decomp_size: usize) -> Vec<u8> {
+    decoder.reset(data);
     let mut out = Vec::with_capacity(decomp_size);
     if decoder.read_to_end(&mut out).is_ok() {
         out
@@ -59,6 +61,7 @@ fn try_decompress(data: &[u8], decomp_size: usize) -> Vec<u8> {
 fn parse_blocks(data: &[u8]) -> Result<(Vec<ParsedBlock>, usize)> {
     let mut blocks = Vec::new();
     let mut offset = FILE_HEADER_SIZE;
+    let mut decoder = ZlibDecoder::new(&data[..0]);
 
     loop {
         if offset + BLOCK_HEADER_SIZE > data.len() {
@@ -85,7 +88,7 @@ fn parse_blocks(data: &[u8]) -> Result<(Vec<ParsedBlock>, usize)> {
         let raw_content = &data[content_start..comp_end];
 
         let decompressed = if comp_size != decomp_size {
-            try_decompress(raw_content, decomp_size)
+            try_decompress(&mut decoder, raw_content, decomp_size)
         } else {
             raw_content.to_vec()
         };
