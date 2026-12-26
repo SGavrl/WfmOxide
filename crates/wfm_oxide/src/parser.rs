@@ -3,7 +3,7 @@ use crate::keysight::{KeysightHeader, BUFFER_TYPE_FLOAT, BUFFER_TYPE_LOGIC};
 use crate::lecroy::{LecroyByteOrder, LecroyHeader, LecroySampleWidth};
 use crate::mmap::{WfmFile, WfmHeader};
 use crate::rohde_schwarz::{format_is_integer, RsHeader};
-use crate::sample::{decode_with, Affine, SampleType};
+use crate::sample::{decode_interwoven, decode_strided, Affine, SampleType, SERIAL_THRESHOLD};
 use crate::siglent::{SiglentHeader, CODE_PER_DIV};
 use crate::structs::{IsfHeader, TektronixHeader, WfmHeader1000E, WfmHeader1000Z, WfmHeader2000, WfmHeader4000};
 use rayon::prelude::*;
@@ -20,68 +20,33 @@ impl Parser {
     }
 
     pub fn get_all_channels(wfm: &WfmFile, start_idx: Option<usize>, length: Option<usize>) -> anyhow::Result<Vec<Option<Vec<f32>>>> {
-        match &wfm.wfm_header {
-            WfmHeader::Ds1000z(header) => {
-                let results: Vec<_> = (0..4).into_par_iter().map(|ch_idx| {
-                    Self::get_channel_data_1000z(wfm, header, ch_idx, start_idx, length).ok()
-                }).collect();
-                Ok(results)
-            },
-            WfmHeader::Ds1000e(header) => {
-                let results: Vec<_> = (0..2).into_par_iter().map(|ch_idx| {
-                    Self::get_channel_data_1000e(wfm, header, ch_idx, start_idx, length).ok()
-                }).collect();
-                Ok(results)
-            },
-            WfmHeader::Ds2000(header) => {
-                let results: Vec<_> = (0..4).into_par_iter().map(|ch_idx| {
-                    Self::get_channel_data_2000(wfm, header, ch_idx, start_idx, length).ok()
-                }).collect();
-                Ok(results)
-            },
-            WfmHeader::Ds4000(header) => {
-                let results: Vec<_> = (0..4).into_par_iter().map(|ch_idx| {
-                    Self::get_channel_data_4000(wfm, header, ch_idx, start_idx, length).ok()
-                }).collect();
-                Ok(results)
-            },
-            WfmHeader::Tektronix(header) => {
-                Ok(vec![Self::get_channel_data_tektronix(wfm, header, 0, start_idx, length).ok()])
-            },
-            WfmHeader::Isf(header) => {
-                Ok(vec![Self::get_channel_data_isf(wfm, header, 0, start_idx, length).ok()])
-            },
-            WfmHeader::Dho(header) => {
-                let results: Vec<_> = (0..4).into_par_iter().map(|ch_idx| {
-                    Self::get_channel_data_dho(wfm, header, ch_idx, start_idx, length).ok()
-                }).collect();
-                Ok(results)
-            }
-            WfmHeader::Keysight(header) => {
-                let n = header.waveforms.len();
-                let results: Vec<_> = (0..n).into_par_iter().map(|ch_idx| {
-                    Self::get_channel_data_keysight(wfm, header, ch_idx, start_idx, length).ok()
-                }).collect();
-                Ok(results)
-            }
-            WfmHeader::Siglent(header) => {
-                let results: Vec<_> = (0..4).into_par_iter().map(|ch_idx| {
-                    Self::get_channel_data_siglent(wfm, header, ch_idx, start_idx, length).ok()
-                }).collect();
-                Ok(results)
-            }
-            WfmHeader::Lecroy(header) => {
-                Ok(vec![Self::get_channel_data_lecroy(wfm, header, header.channel - 1, start_idx, length).ok()])
-            }
-            WfmHeader::RohdeSchwarz(header) => {
-                let n = header.channels.len();
-                let results: Vec<_> = (0..n).into_par_iter().map(|i| {
-                    let ch_idx = header.channels[i].channel - 1;
-                    Self::get_channel_data_rs(wfm, header, ch_idx, start_idx, length).ok()
-                }).collect();
-                Ok(results)
-            }
-        }
+        // Channel number held by each slot of the result.
+        let slots: Vec<usize> = match &wfm.wfm_header {
+            WfmHeader::Ds1000z(_)
+            | WfmHeader::Ds2000(_)
+            | WfmHeader::Ds4000(_)
+            | WfmHeader::Dho(_)
+            | WfmHeader::Siglent(_) => (1..=4).collect(),
+            WfmHeader::Ds1000e(_) => vec![1, 2],
+            WfmHeader::Tektronix(_)
+            | WfmHeader::Isf(_)
+            | WfmHeader::Keysight(_)
+            | WfmHeader::Lecroy(_)
+            | WfmHeader::RohdeSchwarz(_) => wfm.enabled_channels(),
+        };
+        let decode = |&channel: &usize| wfm.extract_channel(channel, start_idx, length).ok();
+
+        // Waking the thread pool costs more than decoding a short capture.
+        let samples: usize = slots
+            .iter()
+            .filter_map(|&channel| wfm.channel_sample_count(channel).ok())
+            .map(|total| Self::apply_slice(total, start_idx, length).1)
+            .fold(0, usize::saturating_add);
+        Ok(if samples < SERIAL_THRESHOLD {
+            slots.iter().map(decode).collect()
+        } else {
+            slots.par_iter().map(decode).collect()
+        })
     }
 
     pub fn get_channel_data_rs(
@@ -131,14 +96,9 @@ impl Parser {
         let row_stride = header.row_stride;
         let bps = header.bytes_per_sample;
 
-        // Map sample index → raw "sample" index inside `raw`.
-        // The closure returns a sample index whose `× bps` yields a byte
-        // offset; we encode the row-stride + channel-slot arithmetic
-        // entirely in the index.
         if bps == 0 {
             return Err(anyhow::anyhow!("R&S: zero bytes_per_sample (format unsupported)"));
         }
-        let raw_idx = move |i: usize| (i * row_stride + chan_byte_offset) / bps;
 
         let sample_type = match header.format_code {
             // INT8
@@ -166,13 +126,7 @@ impl Parser {
         };
 
         let (start_pt, slice_len) = Self::apply_slice(header.record_length, start_idx, length);
-        Ok(decode_with(
-            raw,
-            slice_len,
-            sample_type,
-            transform,
-            move |i| raw_idx(start_pt + i),
-        ))
+        Ok(decode_strided(raw, start_pt * row_stride + chan_byte_offset, row_stride, slice_len, sample_type, transform))
     }
 
     pub fn get_channel_data_lecroy(
@@ -218,13 +172,8 @@ impl Parser {
         };
 
         let (start_pt, slice_len) = Self::apply_slice(header.n_points, start_idx, length);
-        Ok(decode_with(
-            raw,
-            slice_len,
-            sample_type,
-            transform,
-            move |i| start_pt + i,
-        ))
+        let width = sample_type.bytes_per_sample();
+        Ok(decode_strided(raw, start_pt * width, width, slice_len, sample_type, transform))
     }
 
     pub fn get_channel_data_siglent(
@@ -262,13 +211,7 @@ impl Parser {
         let transform = Affine { scale, offset };
 
         let (start_pt, slice_len) = Self::apply_slice(header.wave_length, start_idx, length);
-        Ok(decode_with(
-            raw,
-            slice_len,
-            SampleType::U8,
-            transform,
-            move |i| start_pt + i,
-        ))
+        Ok(decode_strided(raw, start_pt, 1, slice_len, SampleType::U8, transform))
     }
 
     pub fn get_channel_data_keysight(
@@ -313,13 +256,8 @@ impl Parser {
         let total = wf.n_points.min(wf.data_len / bpp);
         let (start_pt, slice_len) = Self::apply_slice(total, start_idx, length);
         let transform = Affine { scale: 1.0, offset: 0.0 };
-        Ok(decode_with(
-            raw,
-            slice_len,
-            sample_type,
-            transform,
-            move |i| start_pt + i,
-        ))
+        let width = sample_type.bytes_per_sample();
+        Ok(decode_strided(raw, start_pt * width, width, slice_len, sample_type, transform))
     }
 
     pub fn get_channel_data_dho(wfm: &WfmFile, header: &DhoHeader, channel_idx: usize, start_idx: Option<usize>, length: Option<usize>) -> anyhow::Result<Vec<f32>> {
@@ -338,13 +276,7 @@ impl Parser {
         let raw_data = &wfm.mmap[header.data_start..header.data_start + total_bytes];
 
         let (start_pt, slice_len) = Self::apply_slice(n_pts, start_idx, length);
-        Ok(decode_with(
-            raw_data,
-            slice_len,
-            SampleType::U16Le,
-            transform,
-            move |i| (start_pt + i) * n_ch + channel_idx,
-        ))
+        Ok(decode_strided(raw_data, (start_pt * n_ch + channel_idx) * 2, n_ch * 2, slice_len, SampleType::U16Le, transform))
     }
 
 
@@ -374,13 +306,7 @@ impl Parser {
             offset: -y_scale * midpoint - y_offset,
         };
 
-        Ok(decode_with(
-            &wfm.mmap[data_start..data_start + points],
-            slice_len,
-            SampleType::U8,
-            transform,
-            |i| start_pt + i,
-        ))
+        Ok(decode_strided(&wfm.mmap[data_start..data_start + points], start_pt, 1, slice_len, SampleType::U8, transform))
     }
 
     pub fn get_channel_data_isf(wfm: &WfmFile, header: &IsfHeader, channel_idx: usize, start_idx: Option<usize>, length: Option<usize>) -> anyhow::Result<Vec<f32>> {
@@ -411,7 +337,7 @@ impl Parser {
             offset: header.yzero - y_scale * header.yoff,
         };
 
-        Ok(decode_with(raw_data, slice_len, ty, transform, |i| start_pt + i))
+        Ok(decode_strided(raw_data, start_pt * bpp, bpp, slice_len, ty, transform))
     }
 
     pub fn get_channel_data_2000(wfm: &WfmFile, header: &WfmHeader2000, channel_idx: usize, start_idx: Option<usize>, length: Option<usize>) -> anyhow::Result<Vec<f32>> {
@@ -444,12 +370,7 @@ impl Parser {
             let raw_a = &wfm.mmap[offset_a..offset_a + half_points];
             let raw_b = &wfm.mmap[offset_b..offset_b + half_points];
 
-            let voltages: Vec<f32> = (0..slice_len).into_par_iter().map(|idx| {
-                let i = start_pt + idx;
-                let raw_byte = if i % 2 == 0 { raw_a[i / 2] } else { raw_b[i / 2] };
-                transform.apply(raw_byte as f32)
-            }).collect();
-            return Ok(voltages);
+            return Ok(decode_interwoven(raw_a, raw_b, start_pt, slice_len, transform));
         }
 
         let data_start = (header.channel_offsets[channel_idx] + header.z_pt_offset) as usize;
@@ -457,13 +378,7 @@ impl Parser {
             return Err(anyhow::anyhow!("Invalid channel data offset"));
         }
 
-        Ok(decode_with(
-            &wfm.mmap[data_start..data_start + points],
-            slice_len,
-            SampleType::U8,
-            transform,
-            |i| start_pt + i,
-        ))
+        Ok(decode_strided(&wfm.mmap[data_start..data_start + points], start_pt, 1, slice_len, SampleType::U8, transform))
     }
 
     pub fn get_channel_data_tektronix(wfm: &WfmFile, header: &TektronixHeader, channel_idx: usize, start_idx: Option<usize>, length: Option<usize>) -> anyhow::Result<Vec<f32>> {
@@ -497,7 +412,7 @@ impl Parser {
             offset: header.y_offset as f32,
         };
 
-        Ok(decode_with(raw_data, slice_len, ty, transform, |i| start_pt + i))
+        Ok(decode_strided(raw_data, start_pt * bpp, bpp, slice_len, ty, transform))
     }
 
     pub fn get_channel_data_1000z(wfm: &WfmFile, header: &WfmHeader1000Z, channel_idx: usize, start_idx: Option<usize>, length: Option<usize>) -> anyhow::Result<Vec<f32>> {
@@ -549,13 +464,7 @@ impl Parser {
         };
 
         let (start_pt, slice_len) = Self::apply_slice(points, start_idx, length);
-        Ok(decode_with(
-            raw_data,
-            slice_len,
-            SampleType::U8,
-            transform,
-            move |i| (start_pt + i) * stride + chan_offset_in_stride,
-        ))
+        Ok(decode_strided(raw_data, start_pt * stride + chan_offset_in_stride, stride, slice_len, SampleType::U8, transform))
     }
 
     pub fn get_channel_data_1000e(wfm: &WfmFile, header: &WfmHeader1000E, channel_idx: usize, start_idx: Option<usize>, length: Option<usize>) -> anyhow::Result<Vec<f32>> {
@@ -596,12 +505,6 @@ impl Parser {
                 buf_start, points, wfm.mmap.len(),
             ));
         }
-        Ok(decode_with(
-            &wfm.mmap[buf_start..],
-            slice_len,
-            SampleType::U8,
-            transform,
-            move |i| start_pt + i,
-        ))
+        Ok(decode_strided(&wfm.mmap[buf_start..], start_pt, 1, slice_len, SampleType::U8, transform))
     }
 }
