@@ -1,8 +1,10 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use wfm_oxide::{TimeAxis, WfmFile};
@@ -350,6 +352,116 @@ fn format_channel_list(channels: &[usize]) -> String {
         .join(", ")
 }
 
+/// Rows formatted by one task. Memory use is bounded by one batch of tasks.
+const ROWS_PER_TASK: usize = 16 * 1024;
+
+/// Format `n_rows` rows in parallel and write them in order.
+///
+/// `format(state, rows, out)` appends the given rows to `out`; `init` creates
+/// the scratch state a task needs.
+fn write_rows<S: Send>(
+    w: &mut impl Write,
+    n_rows: usize,
+    init: impl Fn() -> S + Sync,
+    format: impl Fn(&mut S, Range<usize>, &mut Vec<u8>) + Sync,
+) -> std::io::Result<()> {
+    let tasks = if n_rows <= ROWS_PER_TASK { 1 } else { 4 * rayon::current_num_threads() };
+    let mut buffers: Vec<(S, Vec<u8>)> = (0..tasks).map(|_| (init(), Vec::new())).collect();
+    for batch in (0..n_rows).step_by(tasks * ROWS_PER_TASK) {
+        let fill = |(k, (state, out)): (usize, &mut (S, Vec<u8>))| {
+            let start = (batch + k * ROWS_PER_TASK).min(n_rows);
+            let end = (start + ROWS_PER_TASK).min(n_rows);
+            out.clear();
+            format(state, start..end, out);
+        };
+        if tasks == 1 {
+            buffers.iter_mut().enumerate().for_each(fill);
+        } else {
+            buffers.par_iter_mut().enumerate().for_each(fill);
+        }
+        for (_, out) in &buffers {
+            w.write_all(out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Append `value` exactly as `{}` prints it: the shortest digits that read back
+/// to the same number, never in exponent notation.
+///
+/// `zmij` finds the digits several times faster than `core::fmt`, but the two
+/// differ when the exact value lies halfway between the two shortest
+/// candidates. Below 2^32 a value with that few decimals always ends with at
+/// least 12 zero bits, so those (1 in 4096) and larger values go through `{}`.
+fn push_f64(value: f64, out: &mut Vec<u8>) {
+    let halfway_possible = value.to_bits().trailing_zeros() >= 12;
+    // The comparison is also false for NaN.
+    let in_range = value.abs() < 4_294_967_296.0;
+    if !in_range || halfway_possible {
+        write!(out, "{}", value).expect("writing to a Vec cannot fail");
+        return;
+    }
+    let mut buffer = zmij::Buffer::new();
+    let text = buffer.format_finite(value);
+    // In this range only small values have an exponent: `-d.ddde-N`.
+    let Some((mantissa, exponent)) = text.split_once("e-") else {
+        out.extend_from_slice(text.strip_suffix(".0").unwrap_or(text).as_bytes());
+        return;
+    };
+    let exponent: usize = exponent.parse().expect("zmij writes a decimal exponent");
+    let digits = match mantissa.strip_prefix('-') {
+        Some(rest) => {
+            out.push(b'-');
+            rest
+        }
+        None => mantissa,
+    };
+    out.extend_from_slice(b"0.");
+    out.resize(out.len() + exponent - 1, b'0');
+    out.extend(digits.bytes().filter(|&b| b != b'.'));
+}
+
+/// Remembers the text of recent voltages. An ADC produces few distinct codes
+/// (256 at 8 bits), so nearly every sample repeats a value already formatted.
+struct VoltText {
+    slots: Vec<VoltSlot>,
+}
+
+#[derive(Copy, Clone)]
+struct VoltSlot {
+    bits: u32,
+    /// Text length; 0 marks an empty slot.
+    len: u8,
+    text: [u8; 27],
+}
+
+impl VoltText {
+    const SLOT_BITS: u32 = 10;
+
+    fn new() -> Self {
+        let empty = VoltSlot { bits: 0, len: 0, text: [0; 27] };
+        VoltText { slots: vec![empty; 1 << Self::SLOT_BITS] }
+    }
+
+    fn append(&mut self, volts: f32, out: &mut Vec<u8>) {
+        let bits = volts.to_bits();
+        let slot = &mut self.slots[(bits.wrapping_mul(0x9e37_79b1) >> (32 - Self::SLOT_BITS)) as usize];
+        if slot.len != 0 && slot.bits == bits {
+            out.extend_from_slice(&slot.text[..slot.len as usize]);
+            return;
+        }
+        let start = out.len();
+        write!(out, "{}", volts).expect("writing to a Vec cannot fail");
+        let text = &out[start..];
+        // Very small or very large values do not fit and are formatted each time.
+        if text.len() <= slot.text.len() {
+            slot.bits = bits;
+            slot.len = text.len() as u8;
+            slot.text[..text.len()].copy_from_slice(text);
+        }
+    }
+}
+
 fn write_csv(
     output: &Path,
     channels: &[usize],
@@ -368,21 +480,20 @@ fn write_csv(
     header_cols.extend(channels.iter().map(|c| format!("CH{}", c)));
     writeln!(w, "{}", header_cols.join(","))?;
 
-    for i in 0..n_samples {
-        let mut col_idx = 0;
-        if let Some(t) = time_axis {
-            write!(w, "{}", t.x_origin + (start_pt + i) as f64 * t.x_increment)?;
-            col_idx = 1;
-        }
-        for col in data.iter() {
-            if col_idx > 0 {
-                w.write_all(b",")?;
+    write_rows(&mut w, n_samples, VoltText::new, |volts, rows, out| {
+        for i in rows {
+            if let Some(t) = time_axis {
+                push_f64(t.at(start_pt + i), out);
             }
-            write!(w, "{}", col[i])?;
-            col_idx += 1;
+            for (k, col) in data.iter().enumerate() {
+                if k > 0 || time_axis.is_some() {
+                    out.push(b',');
+                }
+                volts.append(col[i], out);
+            }
+            out.push(b'\n');
         }
-        w.write_all(b"\n")?;
-    }
+    })?;
     w.flush()?;
     Ok(())
 }
@@ -433,32 +544,88 @@ fn write_npy(
     w.write_all(&(header_bytes.len() as u16).to_le_bytes())?;
     w.write_all(header_bytes)?;
 
-    match (time_axis, channels.len()) {
-        // Structured: 8 bytes time + 4 bytes per channel, per record.
-        (Some(t), _) => {
-            for i in 0..n_samples {
-                let ts = t.x_origin + (start_pt + i) as f64 * t.x_increment;
-                w.write_all(&ts.to_le_bytes())?;
-                for col in data {
-                    w.write_all(&col[i].to_le_bytes())?;
-                }
+    // Each record is the optional f64 time followed by one f32 per channel.
+    let time_bytes = if time_axis.is_some() { 8 } else { 0 };
+    let record = time_bytes + 4 * data.len();
+    write_rows(&mut w, n_samples, || (), |_, rows, out| {
+        out.resize(rows.len() * record, 0);
+        if let Some(t) = time_axis {
+            for (i, rec) in rows.clone().zip(out.chunks_exact_mut(record)) {
+                rec[..8].copy_from_slice(&t.at(start_pt + i).to_le_bytes());
             }
         }
-        // No time, single channel — 1D f32.
-        (None, 1) => {
-            for &v in &data[0] {
-                w.write_all(&v.to_le_bytes())?;
+        for (k, col) in data.iter().enumerate() {
+            let at = time_bytes + 4 * k;
+            for (v, rec) in col[rows.clone()].iter().zip(out.chunks_exact_mut(record)) {
+                rec[at..at + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
-        // No time, multi channel — 2D f32 (n_samples, n_channels).
-        (None, _) => {
-            for i in 0..n_samples {
-                for col in data {
-                    w.write_all(&col[i].to_le_bytes())?;
-                }
+    })?;
+    w.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(seed: u64) -> impl Iterator<Item = u64> {
+        let mut x = seed;
+        std::iter::repeat_with(move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        })
+    }
+
+    #[test]
+    fn f64_text_matches_display() {
+        let special = [
+            0.0, -0.0, 1.0, -1.0, 0.1, 100.0, 123456.75, 1e15, 1e16, 1.5e16, 1.7e17, 1e21, 1e22,
+            5e-324, f64::MIN_POSITIVE, f64::MAX, f64::MIN, 1e-4, 1.25e-5, 1e-5, 9.5e-7, -4.0e-8,
+            f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        ];
+        let any = noise(1).take(200_000).map(f64::from_bits);
+        let times = noise(2).take(200_000).map(|b| -1.2051e-3 + (b % 1_000_000_000) as f64 * 4.0e-8);
+        // Few significant bits: where halfway cases live.
+        let dyadic = noise(5).take(200_000).map(|b| (b >> 44) as f64 / (1u64 << (b % 40)) as f64);
+        let mut out = Vec::new();
+        for v in special.into_iter().chain(any).chain(times).chain(dyadic) {
+            out.clear();
+            push_f64(v, &mut out);
+            assert_eq!(std::str::from_utf8(&out).unwrap(), format!("{v}"));
+        }
+    }
+
+    #[test]
+    fn volt_text_matches_display() {
+        let mut volts = VoltText::new();
+        let mut out = Vec::new();
+        // Few distinct values hit the slots; raw bit patterns evict and overflow them.
+        let codes = noise(3).take(50_000).map(|b| (b % 256) as f32 * 0.04 - 5.08);
+        let any = noise(4).take(50_000).map(|b| f32::from_bits(b as u32));
+        for v in codes.chain(any).chain([0.0, -0.0, f32::MAX, f32::MIN_POSITIVE, f32::NAN]) {
+            for _ in 0..2 {
+                out.clear();
+                volts.append(v, &mut out);
+                assert_eq!(std::str::from_utf8(&out).unwrap(), format!("{v}"));
             }
         }
     }
-    w.flush()?;
-    Ok(())
+
+    #[test]
+    fn rows_are_written_once_and_in_order() {
+        for n in [0, 1, ROWS_PER_TASK, ROWS_PER_TASK + 1, 40 * ROWS_PER_TASK + 7] {
+            let mut got = Vec::new();
+            write_rows(&mut got, n, || (), |_, rows, out| {
+                for i in rows {
+                    out.extend_from_slice(&(i as u32).to_le_bytes());
+                }
+            })
+            .unwrap();
+            let want: Vec<u8> = (0..n as u32).flat_map(u32::to_le_bytes).collect();
+            assert!(got == want, "{n} rows");
+        }
+    }
 }
